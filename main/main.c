@@ -3,6 +3,7 @@
 #include "class/hid/hid_device.h"
 #include "esp_event.h"
 #include "esp_http_server.h"
+#include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_pm.h"
 #include "esp_wifi.h"
@@ -11,6 +12,8 @@
 #include "nvs_flash.h"
 #include "sdkconfig.h"
 #include "tinyusb.h"
+#include "tinyusb_cdc_acm.h"
+#include "tinyusb_console.h"
 #include "tinyusb_default_config.h"
 #include "secrets.h"
 
@@ -21,7 +24,11 @@
 
 #define HOSTNAME "esp32-usb-waker"
 
+static const char *TAG = "waker";
 static volatile bool remote_wakeup_enabled;
+static volatile bool wifi_got_ip;
+static volatile int wifi_disconnects;
+static volatile int wifi_last_reason;
 
 enum { REPORT_KEYBOARD = 1, REPORT_SYSTEM = 2 };
 
@@ -39,11 +46,17 @@ static const char *string_descriptor[] = {
     "USB waker",
     "1",
     "USB waker keyboard",
+    "USB waker console",
 };
 
+// Composite HID keyboard + CDC serial console, so Wi-Fi problems are visible
+// over the same USB cable instead of failing silently.
+#define CONFIG_TOTAL_LEN (TUD_CONFIG_DESC_LEN + TUD_HID_DESC_LEN + TUD_CDC_DESC_LEN)
+
 static const uint8_t configuration_descriptor[] = {
-    TUD_CONFIG_DESCRIPTOR(1, 1, 0, TUD_CONFIG_DESC_LEN + TUD_HID_DESC_LEN, TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 100),
+    TUD_CONFIG_DESCRIPTOR(1, 3, 0, CONFIG_TOTAL_LEN, TUSB_DESC_CONFIG_ATT_REMOTE_WAKEUP, 100),
     TUD_HID_DESCRIPTOR(0, 4, HID_ITF_PROTOCOL_NONE, sizeof(report_descriptor), 0x81, 16, 10),
+    TUD_CDC_DESCRIPTOR(1, 5, 0x82, 8, 0x03, 0x83, 64),
 };
 
 uint8_t const *tud_hid_descriptor_report_cb(uint8_t instance)
@@ -84,12 +97,56 @@ static void start_usb(void)
     config.descriptor.string_count = sizeof(string_descriptor) / sizeof(string_descriptor[0]);
 
     ESP_ERROR_CHECK(tinyusb_driver_install(&config));
+
+    // Serial console on the CDC interface (logs only; never prints secrets)
+    const tinyusb_config_cdcacm_t cdc = {.cdc_port = TINYUSB_CDC_ACM_0};
+    ESP_ERROR_CHECK(tinyusb_cdcacm_init(&cdc));
+    ESP_ERROR_CHECK(tinyusb_console_init(TINYUSB_CDC_ACM_0));
 }
 
 static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
-    if (id == WIFI_EVENT_STA_START || id == WIFI_EVENT_STA_DISCONNECTED) {
+    if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        ip_event_got_ip_t *event = data;
+        wifi_got_ip = true;
+        ESP_LOGI(TAG, "GOT_IP ip=" IPSTR " gw=" IPSTR, IP2STR(&event->ip_info.ip), IP2STR(&event->ip_info.gw));
+        return;
+    }
+    if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
+        wifi_got_ip = false;
+        ESP_LOGW(TAG, "LOST_IP");
+        return;
+    }
+    if (id == WIFI_EVENT_STA_CONNECTED) {
+        wifi_event_sta_connected_t *event = data;
+        ESP_LOGI(TAG, "connected channel=%d authmode=%d", event->channel, event->authmode);
+    } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
+        wifi_event_sta_disconnected_t *event = data;
+        wifi_got_ip = false;
+        wifi_disconnects++;
+        wifi_last_reason = event->reason;
+        // reason: 201 no AP found, 15/202/204 auth/SAE, 200 beacon timeout
+        ESP_LOGW(TAG, "disconnected reason=%d rssi=%d count=%d", event->reason, event->rssi, wifi_disconnects);
+        vTaskDelay(pdMS_TO_TICKS(1000));
         esp_wifi_connect();
+    } else if (id == WIFI_EVENT_STA_START) {
+        esp_wifi_connect();
+    }
+}
+
+// Periodic state dump, so a late serial capture still shows where things stand.
+static void state_dump_task(void *arg)
+{
+    while (true) {
+        wifi_ap_record_t ap;
+        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+            ESP_LOGI(TAG, "state got_ip=%d disconnects=%d rssi=%d channel=%d authmode=%d usb_mounted=%d usb_suspended=%d",
+                     wifi_got_ip, wifi_disconnects, ap.rssi, ap.primary, ap.authmode, tud_mounted(), tud_suspended());
+        } else {
+            ESP_LOGI(TAG, "state got_ip=%d disconnects=%d last_reason=%d usb_mounted=%d usb_suspended=%d",
+                     wifi_got_ip, wifi_disconnects, wifi_last_reason, tud_mounted(), tud_suspended());
+        }
+        vTaskDelay(pdMS_TO_TICKS(5000));
     }
 }
 
@@ -103,15 +160,25 @@ static void start_wifi(void)
     wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&init));
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_wifi_event, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, ESP_EVENT_ANY_ID, on_wifi_event, NULL));
+    // Default country "01" only passively scans channels 12-13; set a real one.
+    ESP_ERROR_CHECK(esp_wifi_set_country_code("US", true));
 
     // Join the network and keep rejoining it
-    wifi_config_t config = {.sta = {.ssid = WIFI_SSID, .password = WIFI_PASSWORD, .listen_interval = 10}};
+    wifi_config_t config = {.sta = {.ssid = WIFI_SSID,
+                                     .password = WIFI_PASSWORD,
+                                     .listen_interval = 3,
+                                     .threshold = {.authmode = WIFI_AUTH_WPA2_PSK},
+                                     .pmf_cfg = {.capable = true, .required = false},
+                                     .sae_pwe_h2e = WPA3_SAE_PWE_BOTH}};
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &config));
     ESP_ERROR_CHECK(esp_wifi_start());
 
-    // The radio wakes for every 10th beacon, about once a second
-    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_MAX_MODEM));
+    // USB-powered, no battery: no modem sleep, so ping/HTTP answer promptly
+    // (MIN/MAX_MODEM made the board answer ~1s late and look offline).
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+    xTaskCreate(state_dump_task, "state_dump", 4096, NULL, 1, NULL);
 }
 
 static const char *usb_state(void)
@@ -174,6 +241,20 @@ static esp_err_t get_status(httpd_req_t *request)
     return httpd_resp_sendstr(request, body);
 }
 
+// A real key press (F15: harmless on Windows) for Modern Standby hosts, where
+// the USB link stays "awake" during sleep and remote wakeup alone is a no-op.
+static void press_wake_key(void)
+{
+    if (!tud_hid_ready()) {
+        return;
+    }
+    uint8_t report[8] = {0, 0, HID_KEY_F15, 0, 0, 0, 0, 0};
+    tud_hid_report(REPORT_KEYBOARD, report, sizeof(report));
+    vTaskDelay(pdMS_TO_TICKS(100));
+    memset(report, 0, sizeof(report));
+    tud_hid_report(REPORT_KEYBOARD, report, sizeof(report));
+}
+
 static esp_err_t post_wake(httpd_req_t *request)
 {
     if (!authorized(request)) {
@@ -182,12 +263,18 @@ static esp_err_t post_wake(httpd_req_t *request)
     if (!tud_mounted()) {
         return reply(request, "409 Conflict", "usb unmounted: the host is off, hibernating or unplugged\n");
     }
-    if (!tud_suspended()) {
-        return reply(request, "200 OK", "awake\n");
+    if (tud_suspended()) {
+        if (tinyusb_remote_wakeup() != ESP_OK) {
+            return reply(request, "409 Conflict", "the host did not enable remote wakeup\n");
+        }
+        // Give the bus a moment to resume, then press a key as well.
+        for (int waited = 0; waited < 2000 && tud_suspended(); waited += 100) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
     }
-    if (tinyusb_remote_wakeup() != ESP_OK) {
-        return reply(request, "409 Conflict", "the host did not enable remote wakeup\n");
-    }
+    // Not suspended (Modern Standby) or just resumed: a key press is what
+    // actually wakes the host. Harmless if it was already awake.
+    press_wake_key();
 
     return reply(request, "202 Accepted", "waking\n");
 }
@@ -296,6 +383,9 @@ static void start_http(void)
 {
     httpd_handle_t server = NULL;
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    // Polling clients (e.g. Home Assistant) hold keep-alive sockets; without
+    // purging, the 7-socket pool fills and new requests hang.
+    config.lru_purge_enable = true;
     ESP_ERROR_CHECK(httpd_start(&server, &config));
 
     httpd_uri_t status = {.uri = "/status", .method = HTTP_GET, .handler = get_status};

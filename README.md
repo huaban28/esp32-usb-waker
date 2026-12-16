@@ -1,5 +1,13 @@
 # esp32-usb-waker
 
+> Fork of [GedasFX/esp32-usb-waker](https://github.com/GedasFX/esp32-usb-waker) with fixes
+> from getting it working on a Dell Latitude 5320 (Modern Standby) on a WPA3 network:
+> WPA3 PMF/SAE config, Wi-Fi country code, `WIFI_PS_NONE` (modem sleep made it look
+> offline), composite HID + CDC serial console with Wi-Fi event/state logging (disconnect
+> reason, GOT_IP, 5 s state dump), HTTP `lru_purge_enable` for polling clients, and
+> `/wake` sending a real F15 key press — Modern Standby hosts keep USB "awake" during
+> sleep, so remote wakeup alone was a no-op there.
+
 Wake-on-LAN doesn't work on every PC. This firmware takes another route: an ESP32-S3 plugs
 into the PC's USB port as a keyboard, and an HTTP request to the board over Wi-Fi wakes the
 PC the way a key press would.
@@ -44,6 +52,11 @@ curl -X POST -H "Authorization: Bearer <token>" http://<board>/wake
    idf.py --preset default build
    idf.py --preset default merge-bin    # build/default/merged-binary.bin
    ```
+
+   The `default` preset targets 8 MB boards (Seeed XIAO ESP32-S3). For the
+   Waveshare ESP32-S3-Zero (4 MB flash, ceramic antenna, larger BOOT/RESET
+   buttons) use the `zero` preset instead — same commands with
+   `--preset zero`, output in `build/zero/merged-binary.bin`.
 
 3. Erase the flash, then write `merged-binary.bin` at `0x0` with `esptool` or
    [esptool-js](https://espressif.github.io/esptool-js/) in Chrome; esptool-js suggests

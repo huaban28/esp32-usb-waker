@@ -9,6 +9,14 @@
             }
         },
         {
+            "name": "zero",
+            "binaryDir": "build/zero",
+            "cacheVariables": {
+                "SDKCONFIG_DEFAULTS": "sdkconfig.defaults;sdkconfig.zero",
+                "SDKCONFIG": "./build/zero/sdkconfig"
+            }
+        },
+        {
             "name": "dev",
             "binaryDir": "build/dev",
             "cacheVariables": {

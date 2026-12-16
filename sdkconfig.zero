@@ -1,0 +1,4 @@
+# Waveshare ESP32-S3-Zero (ESP32-S3FH4R2): 4MB flash / 2MB quad PSRAM,
+# ceramic antenna, native USB-C. The default preset targets the 8MB XIAO;
+# flashing an 8MB image layout onto this board will not fit.
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
