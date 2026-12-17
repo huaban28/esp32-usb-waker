@@ -103,7 +103,48 @@ while ((Get-Date) -lt $deadline -and -not (Test-Up 1500)) { Start-Sleep -Seconds
 exit 0
 ```
 
+## Example: Home Assistant button
+
+Put the token in `secrets.yaml`:
+
+```yaml
+waker_auth: "Bearer <token>"
+```
+
+Then in `configuration.yaml`:
+
+```yaml
+rest_command:
+  wake_pc:
+    url: "http://<board>/wake"
+    method: POST
+    headers:
+      Authorization: !secret waker_auth
+
+rest:
+  - resource: "http://<board>/status"
+    scan_interval: 30
+    headers:
+      Authorization: !secret waker_auth
+    sensor:
+      - name: "PC waker state"
+        value_template: "{{ value_json.usb }}"
+        json_attributes:
+          - remoteWakeup
+```
+
+Add a dashboard button card whose tap action calls `rest_command.wake_pc`, plus an
+entities row for `sensor.pc_waker_state`. Note the HA host must be able to route to the
+board's subnet — if the board sits on a different VLAN/subnet than HA, the sensor stays
+unavailable until routing (or a subnet route) is in place.
+
 ## What to know
+
+- **`/status` can report `awake` while a Modern Standby PC is asleep.** Modern Standby
+  (S0ix) hosts may keep USB devices enumerated and "awake" during sleep, so the `usb`
+  field reflects the USB link state, not a reliable PC power state on such machines.
+  `/wake` still works there because this fork sends a real F15 key press. Treat the
+  status sensor as link health, not proof the PC is on.
 
 - **Plugged in during sleep, it can't wake the PC.** The PC sets up USB devices only while
   awake, so until its next wake `/status` says `unmounted` and `/wake` returns 409. Nor can
