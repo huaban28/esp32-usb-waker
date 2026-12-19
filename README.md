@@ -61,8 +61,9 @@ curl -X POST -H "Authorization: Bearer <token>" http://<board>/wake
 3. Erase the flash, then write `merged-binary.bin` at `0x0` with `esptool` or
    [esptool-js](https://espressif.github.io/esptool-js/) in Chrome; esptool-js suggests
    `0x1000`, the older ESP32's address. Replug the board to start the firmware.
-4. Plug it **directly into a USB port on the PC itself** — not through a docking
-   station or hub — while the PC is awake. The board asks the router for an address as
+4. Plug it into the same place the PC's peripherals live: if the PC is connected
+   to a docking station, plug the board **into the dock**; otherwise into a USB
+   port on the PC itself. Do this while the PC is awake. The board asks the router for an address as
    `esp32-usb-waker`: if your router puts such names in its DNS, use
    `http://esp32-usb-waker`; if not, reserve the board's address in the router.
 5. Check it: put the PC to sleep; `/status` should say `suspended` with `remoteWakeup`
@@ -141,11 +142,12 @@ unavailable until routing (or a subnet route) is in place.
 
 ## What to know
 
-- **Plug the board directly into the PC, not into a docking station.** On the Dell
-  Latitude 5320 + Dell USB-C dock this fork was tested with, the same board plugged
-  into the dock could not wake the PC from sleep; plugged straight into the laptop's
-  own USB port (short cable), wake works reliably (re-verified 2026-12-18). If wake
-  fails, try a direct port before debugging firmware.
+- **If the PC is docked, plug the board into the dock.** On the Dell Latitude 5320
+  + Dell USB-C dock this fork was tested with, wake only works with the board
+  plugged into the docking station while the PC is connected to that dock — the
+  same board in the laptop's own USB port did not wake it in that setup
+  (verified 2026-12-18). If wake fails, check which side of the dock the board is
+  on before debugging firmware.
 - **`/status` can report `awake` while a Modern Standby PC is asleep.** Modern Standby
   (S0ix) hosts may keep USB devices enumerated and "awake" during sleep, so the `usb`
   field reflects the USB link state, not a reliable PC power state on such machines.
